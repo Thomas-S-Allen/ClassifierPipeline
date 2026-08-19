@@ -56,6 +56,8 @@ def test_emit_event_uses_registered_run_metrics_context(tmp_path, monkeypatch):
         enabled=True,
         path=str(events_path),
         context_id="ctx-1",
+        message_trace_enabled=True,
+        message_trace_path=str(tmp_path / "message_trace.jsonl"),
         config=config,
         context_dir=str(context_dir),
     )
@@ -75,6 +77,8 @@ def test_emit_event_uses_registered_run_metrics_context(tmp_path, monkeypatch):
     assert payloads[0]["stage"] == "task_timing"
     assert payloads[0]["extra"]["name"] == "task_update_record"
     assert payloads[0]["context_id"] == "ctx-1"
+    assert resolved["message_trace_enabled"] is True
+    assert resolved["message_trace_path"].endswith("message_trace.jsonl")
 
 
 def test_emit_event_without_explicit_context_id_uses_registered_run_context(tmp_path, monkeypatch):

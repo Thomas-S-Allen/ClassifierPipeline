@@ -42,6 +42,7 @@ from adsputils import ADSCelery
 import ClassifierPipeline.app as app_module
 import ClassifierPipeline.utilities as utils
 import ClassifierPipeline.perf_metrics as perf_metrics
+import ClassifierPipeline.message_trace as message_trace
 from ClassifierPipeline.classifier import Classifier
 import ClassifierPipeline.pre_ingest_state as pre_ingest_state
 from adsputils import load_config, setup_logging
@@ -140,8 +141,9 @@ def prepare_pre_ingest_run(filename, proj_home_path=_UNSET):
 
 # ============================= TASKS ============================================= #
 
-@app.task(queue="update-record")
-def task_update_record(message,pipeline='classifier', output_format='tsv'):
+@app.task(queue="update-record", bind=True)
+@message_trace.trace_task("update")
+def task_update_record(self, message,pipeline='classifier', output_format='tsv'):
     """
     Entry point task to receive classification requests from the master.
 
@@ -159,10 +161,12 @@ def task_update_record(message,pipeline='classifier', output_format='tsv'):
 
     request_list = utils.classifyRequestRecordList_to_list(message)
     if not request_list:
+        message_trace.mark_task_skipped(self.request)
         logger.info("No records received by task_update_record")
         return {"run_id": None, "records_submitted": 0}
     context_id = _batch_context_id(request_list)
     first_request = request_list[0]
+    flow_ids = message_trace.flow_ids_for_request(self.request, request_list, allow_generate=True)
 
     if 'operation_step' in first_request:
         operation_step = first_request['operation_step']
@@ -256,7 +260,9 @@ def task_update_record(message,pipeline='classifier', output_format='tsv'):
                 record['run_id'] = run_id
             normalized_records.append(record)
 
-        for sub_batch in _chunk_records(normalized_records, classify_batch_size):
+        for batch_start in range(0, len(normalized_records), classify_batch_size):
+            sub_batch = normalized_records[batch_start:batch_start + classify_batch_size]
+            sub_batch_flow_ids = flow_ids[batch_start:batch_start + classify_batch_size]
             logger.debug("creating output message")
             logger.debug(f"Records {sub_batch}")
             out_message = utils.list_to_ClassifyRequestRecordList(sub_batch)
@@ -267,7 +273,16 @@ def task_update_record(message,pipeline='classifier', output_format='tsv'):
             if delay_message:
                 logger.debug('Using delay')
                 logger.debug('Output Record before delay: {}'.format(out_message))
-                task_send_input_record_to_classifier.delay(out_message)
+                message_trace.publish_traced(
+                    task_send_input_record_to_classifier,
+                    out_message,
+                    sub_batch,
+                    sub_batch_flow_ids,
+                    run_id,
+                    context_id,
+                    self.request,
+                    config=config,
+                )
             else:
                 task_send_input_record_to_classifier(out_message)
             enqueue_ms = (time.perf_counter() - enqueue_start) * 1000.0
@@ -295,8 +310,9 @@ def task_update_record(message,pipeline='classifier', output_format='tsv'):
 
 # @app.task(queue="unclassified-queue")
 # @app.task(queue="update-record")
-@app.task(queue="classify-record")
-def task_send_input_record_to_classifier(message):
+@app.task(queue="classify-record", bind=True)
+@message_trace.trace_task("classify")
+def task_send_input_record_to_classifier(self, message):
     """
     Task to perform classification inference on a record.
 
@@ -311,6 +327,7 @@ def task_send_input_record_to_classifier(message):
         return
     run_id = records[0].get("run_id")
     context_id = _batch_context_id(records)
+    input_flow_ids = message_trace.flow_ids_for_request(self.request, records)
     with perf_metrics.timed_profile(
         category="task_timing",
         name="task_send_input_record_to_classifier",
@@ -324,6 +341,7 @@ def task_send_input_record_to_classifier(message):
         logger.debug("Delay set for queue messages: {}".format(delay_message))
 
         claimed_records = []
+        claimed_flow_ids = []
         for index, record in enumerate(records):
             if pre_ingest_state._claim_pre_ingest_stage(
                 record,
@@ -331,8 +349,10 @@ def task_send_input_record_to_classifier(message):
                 pre_ingest_state._PRE_INGEST_CLASSIFY_LEASE_SECONDS,
             ):
                 claimed_records.append(record)
+                claimed_flow_ids.append(input_flow_ids[index])
 
         if not claimed_records:
+            message_trace.mark_task_skipped(self.request)
             logger.info("Skipping classify task because all pre-ingest records were already processed")
             return
 
@@ -429,7 +449,16 @@ def task_send_input_record_to_classifier(message):
 
         if delay_message:
             logger.debug('out_message before delay: {}'.format(out_message))
-            task_index_classified_record.delay(out_message)
+            message_trace.publish_traced(
+                task_index_classified_record,
+                out_message,
+                processed_records,
+                claimed_flow_ids,
+                run_id,
+                context_id,
+                self.request,
+                config=config,
+            )
         else:
             task_index_classified_record(out_message)
 
@@ -437,8 +466,9 @@ def task_send_input_record_to_classifier(message):
 
 
 # @app.task(queue="classify-record")
-@app.task(queue="index-record")
-def task_index_classified_record(message):
+@app.task(queue="index-record", bind=True)
+@message_trace.trace_task("index")
+def task_index_classified_record(self, message):
     """
     Task to store classified records into the database.
 

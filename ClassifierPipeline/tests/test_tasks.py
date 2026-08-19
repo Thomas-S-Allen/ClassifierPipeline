@@ -1,15 +1,40 @@
 import importlib
 import sys
 import types
+from functools import wraps
 
 import pytest
 
 
 class IdentityDecorator:
     def __call__(self, *args, **kwargs):
+        bind = bool(kwargs.get("bind"))
+
         def wrapper(func):
-            func.delay = func
-            return func
+            request = types.SimpleNamespace(
+                id="task-id",
+                root_id="task-id",
+                parent_id=None,
+                retries=0,
+                headers={},
+                delivery_info={},
+                hostname="test-worker",
+            )
+
+            @wraps(func)
+            def task(*task_args, **task_kwargs):
+                if bind:
+                    task_self = types.SimpleNamespace(request=request, app=types.SimpleNamespace(conf={}))
+                    return func(task_self, *task_args, **task_kwargs)
+                return func(*task_args, **task_kwargs)
+
+            task.request = request
+            task.delay = task
+            task.apply_async = lambda args=None, kwargs=None, **options: task(
+                *(args or []), **(kwargs or {})
+            )
+            task.name = "ClassifierPipeline.tasks.{}".format(func.__name__)
+            return task
         return wrapper
 
 
@@ -176,6 +201,52 @@ def test_task_update_record_forwards_fixed_size_sub_batches(monkeypatch, base_fa
     assert result["records_submitted"] == 3
     assert [len(batch) for batch in forwarded] == [2, 1]
     assert forwarded[0][0]["run_id"] == forwarded[0][1]["run_id"]
+
+
+def test_task_update_record_tracing_preserves_flow_ids_across_rebatching(
+    monkeypatch, base_fake_config, dummy_logger, tmp_path
+):
+    module, _ = _import_tasks_module(monkeypatch, base_fake_config, dummy_logger)
+    module.config["DELAY_MESSAGE"] = True
+    module.config["CLASSIFY_STAGE_BATCH_SIZE"] = 2
+    module.utils.prepare_output_file = lambda path: None
+    module.utils.classifyRequestRecordList_to_list = lambda message: [dict(item) for item in message]
+    module.utils.list_to_ClassifyRequestRecordList = lambda payload: payload
+    module.perf_metrics.emit_event = lambda **kwargs: None
+    trace_path = tmp_path / "message_trace.jsonl"
+    module.task_update_record.request.headers = {
+        "message_trace_enabled": True,
+        "message_trace_path": str(trace_path),
+        "record_flow_ids": ["root:0", "root:1", "root:2"],
+        "trace_run_id": "RUNID",
+        "trace_context_id": "ctx",
+    }
+    published = []
+
+    class CaptureTask:
+        name = "ClassifierPipeline.tasks.task_send_input_record_to_classifier"
+
+        def apply_async(self, **kwargs):
+            published.append(kwargs)
+            return None
+
+    module.task_send_input_record_to_classifier = CaptureTask()
+    payload = [
+        {"bibcode": "B1", "title": "T1", "abstract": "A1"},
+        {"bibcode": "B2", "title": "T2", "abstract": "A2"},
+        {"bibcode": "B3", "title": "T3", "abstract": "A3"},
+    ]
+
+    module.task_update_record(payload)
+
+    assert [item["headers"]["record_flow_ids"] for item in published] == [
+        ["root:0", "root:1"],
+        ["root:2"],
+    ]
+    assert [item["headers"]["trace_record_ids"] for item in published] == [
+        ["B1", "B2"],
+        ["B3"],
+    ]
 
 
 def test_task_update_record_emits_batch_enqueue_metric(monkeypatch, base_fake_config, dummy_logger):

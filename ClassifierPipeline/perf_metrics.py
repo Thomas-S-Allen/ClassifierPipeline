@@ -82,6 +82,8 @@ def register_run_metrics_context(
     enabled: bool,
     path: Optional[str],
     context_id: Optional[str] = None,
+    message_trace_enabled: bool = False,
+    message_trace_path: Optional[str] = None,
     config: Optional[dict] = None,
     context_dir: Optional[str] = None,
 ) -> None:
@@ -99,6 +101,8 @@ def register_run_metrics_context(
             "enabled": bool(enabled),
             "path": path,
             "context_id": context_id,
+            "message_trace_enabled": bool(message_trace_enabled),
+            "message_trace_path": message_trace_path,
             "updated_at": time.time(),
         }
         for current_target in targets:
@@ -129,9 +133,17 @@ def resolve_run_metrics_context(
             "enabled": payload.get("enabled"),
             "path": payload.get("path"),
             "context_id": payload.get("context_id"),
+            "message_trace_enabled": payload.get("message_trace_enabled"),
+            "message_trace_path": payload.get("message_trace_path"),
         }
     except Exception:
-        return {"enabled": None, "path": None, "context_id": None}
+        return {
+            "enabled": None,
+            "path": None,
+            "context_id": None,
+            "message_trace_enabled": None,
+            "message_trace_path": None,
+        }
 
 
 def emit_event(
