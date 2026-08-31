@@ -344,15 +344,34 @@ class SciXClassifierCelery(ADSCelery):
                     })
 
                 existing_scores = self._prefetch_scores(session, batch_specs)
+                # Temporary hot-patch idempotency guard. Score rows are durable
+                # completion markers for one run/record, but no database unique
+                # constraint protects this check from concurrent index workers.
+                existing_record_keys = set()
+                for existing_score in existing_scores.values():
+                    if getattr(existing_score, "scix_id", None):
+                        existing_record_keys.add((existing_score.run_id, "scix_id", existing_score.scix_id))
+                    if getattr(existing_score, "bibcode", None):
+                        existing_record_keys.add((existing_score.run_id, "bibcode", existing_score.bibcode))
+
                 new_score_rows = []
                 reused_score_rows = 0
+                idempotency_skipped = 0
+                new_specs = []
+                seen_record_keys = set()
                 for spec in batch_specs:
-                    existing_score = existing_scores.get(spec["dedupe_key"])
-                    if existing_score is not None:
-                        spec["score_id"] = existing_score.id
-                        reused_score_rows += 1
-                        continue
                     record = spec["record"]
+                    identifier_kind, identifier_value = self._record_key(record)
+                    logical_key = (record.get("run_id"), identifier_kind, identifier_value)
+                    spec["logical_key"] = logical_key
+                    if logical_key in existing_record_keys or logical_key in seen_record_keys:
+                        spec["status"] = "record_already_indexed"
+                        idempotency_skipped += 1
+                        if logical_key in existing_record_keys:
+                            reused_score_rows += 1
+                        continue
+                    seen_record_keys.add(logical_key)
+                    spec["status"] = "record_indexed"
                     score_row = models.ScoreTable(
                         bibcode=record['bibcode'],
                         scix_id=record['scix_id'],
@@ -362,6 +381,7 @@ class SciXClassifierCelery(ADSCelery):
                     )
                     spec["score_row"] = score_row
                     new_score_rows.append(score_row)
+                    new_specs.append(spec)
 
                 if new_score_rows:
                     session.add_all(new_score_rows)
@@ -370,10 +390,13 @@ class SciXClassifierCelery(ADSCelery):
                         if spec.get("score_row") is not None:
                             spec["score_id"] = spec["score_row"].id
 
-                existing_finals = self._prefetch_final_collections(session, records)
+                existing_finals = self._prefetch_final_collections(
+                    session,
+                    [spec["record"] for spec in new_specs],
+                ) if new_specs else {"bibcode": {}, "scix_id": {}}
                 new_final_rows = []
                 updated_final_rows = 0
-                for spec in batch_specs:
+                for spec in new_specs:
                     record = spec["record"]
                     existing_final = None
                     if record.get("scix_id"):
@@ -409,6 +432,8 @@ class SciXClassifierCelery(ADSCelery):
                 status="ok",
                 extra={
                     "record_count": len(records),
+                    "new_record_count": len(new_specs),
+                    "idempotency_skipped": idempotency_skipped,
                     "batch_mode": True,
                     "batch_size": len(records),
                     "new_score_rows": len(new_score_rows),
@@ -418,7 +443,7 @@ class SciXClassifierCelery(ADSCelery):
                 },
                 config=config,
             )
-            return [(spec["record"], "record_indexed") for spec in batch_specs]
+            return [(spec["record"], spec["status"]) for spec in batch_specs]
 
     def index_run(self, perf_metrics_context_id=None):
         """

@@ -481,6 +481,7 @@ def task_index_classified_record(self, message):
     records = utils.classifyRequestRecordList_to_list(message)
     run_id = records[0].get("run_id") if records else None
     context_id = _batch_context_id(records)
+    input_flow_ids = message_trace.flow_ids_for_request(self.request, records)
     logger.debug("Records received for indexing: {}".format(records))
     with perf_metrics.timed_profile(
         category="task_timing",
@@ -527,8 +528,54 @@ def task_index_classified_record(self, message):
             for record in records:
                 results.append(app.index_record(record))
 
-        for record, success in results:
+        for result_index, (record, success) in enumerate(results):
             record_id = _record_identifier(record)
+
+            if success == "record_already_indexed":
+                identity_kind = "scix_id" if record.get("scix_id") else "bibcode"
+                request_metadata = message_trace.request_metadata(self.request)
+                skip_extra = {
+                    "operation_step": record.get("operation_step"),
+                    "identity_kind": identity_kind,
+                    "idempotency_source": "scores_table_v1",
+                    "celery_task_id": request_metadata.get("celery_task_id"),
+                    "parent_task_id": request_metadata.get("parent_task_id"),
+                    "root_task_id": request_metadata.get("root_task_id"),
+                    "retries": request_metadata.get("retries"),
+                    "redelivered": request_metadata.get("redelivered"),
+                    "routing_key": request_metadata.get("routing_key"),
+                    "worker_hostname": request_metadata.get("worker_hostname"),
+                    "worker_pid": request_metadata.get("worker_pid"),
+                }
+                perf_metrics.emit_event(
+                    stage="idempotency_skip",
+                    run_id=record.get("run_id"),
+                    context_id=record.get("perf_metrics_context_id"),
+                    record_id=record_id,
+                    status="ok",
+                    extra=skip_extra,
+                    config=config,
+                )
+                flow_id = input_flow_ids[result_index] if len(results) == len(input_flow_ids) else None
+                message_trace.emit_trace_event(
+                    "idempotency_skip",
+                    run_id=record.get("run_id"),
+                    context_id=record.get("perf_metrics_context_id"),
+                    request=self.request,
+                    records=[record],
+                    flow_ids=[flow_id],
+                    stage="index",
+                    status="skipped",
+                    identity_kind=identity_kind,
+                    idempotency_source="scores_table_v1",
+                    config=config,
+                )
+                logger.info(
+                    "Skipping previously indexed record %s for run %s",
+                    record_id,
+                    record.get("run_id"),
+                )
+                continue
 
             stage_start = time.perf_counter()
             try:
