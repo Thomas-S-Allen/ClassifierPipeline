@@ -515,7 +515,10 @@ def classifyRequestRecordList_to_list(message):
     request_list = message.classify_requests
     for request in request_list:
         logger.debug(f'Unpacking request: {request}')
-        output_list.append(MessageToDict(request,preserving_proto_field_name=True))
+        record = MessageToDict(request,preserving_proto_field_name=True)
+        record.setdefault("collections", [])
+        record.setdefault("collection_scores", [])
+        output_list.append(record)
 
     logger.debug(f'Output list from message: {output_list}')
 

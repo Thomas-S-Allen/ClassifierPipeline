@@ -65,6 +65,15 @@ logger = setup_logging('tasks.py', proj_home=proj_home,
                         level=config.get('LOGGING_LEVEL', 'INFO'),
                         attach_stdout=config.get('LOG_STDOUT', True))
 
+class NonRetryingFailureTask(app.Task):
+    abstract = True
+
+    def on_failure(self, exc, task_id, args, kwargs, einfo):
+        logger.error(f'Task {self.name} failed with exception: {exc}')
+        logger.error(f'Task ID: {task_id}, Args: {args}, Kwargs: {kwargs}')
+        logger.error(f'Exception info: {einfo}')
+        # Do not retry on failure
+
 app.conf.CELERY_QUEUES = (
     Queue("update-record", app.exchange, routing_key="update-record"),
     Queue("classify-record", app.exchange, routing_key="classify-record"),
@@ -466,7 +475,7 @@ def task_send_input_record_to_classifier(self, message):
 
 
 # @app.task(queue="classify-record")
-@app.task(queue="index-record", bind=True)
+@app.task(queue="index-record", bind=True, base=NonRetryingFailureTask)
 @message_trace.trace_task("index")
 def task_index_classified_record(self, message):
     """

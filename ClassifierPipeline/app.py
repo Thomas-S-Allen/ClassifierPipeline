@@ -310,6 +310,9 @@ class SciXClassifierCelery(ADSCelery):
                 overrides = self._prefetch_overrides(session, records)
 
                 for index, record in enumerate(records):
+                    record.setdefault("collections", [])
+                    record.setdefault("collection_scores", [])
+
                     if 'operation_step' not in record:
                         record['operation_step'] = 'classify'
                     if 'bibcode' not in record:
