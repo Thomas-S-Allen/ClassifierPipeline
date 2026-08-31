@@ -837,6 +837,50 @@ def test_task_index_classified_record_classify_batch_path(monkeypatch, base_fake
     assert resend_calls == ["B1", "B2"]
 
 
+def test_task_index_classified_record_skips_replayed_side_effects(monkeypatch, base_fake_config, dummy_logger):
+    module, _ = _import_tasks_module(monkeypatch, base_fake_config, dummy_logger)
+    module.utils.classifyRequestRecordList_to_list = lambda message: [dict(message)]
+    module.app.index_records_batch = lambda records: [(records[0], "record_already_indexed")]
+    events = []
+    output_calls = []
+    resend_calls = []
+    module.perf_metrics.emit_event = lambda **kwargs: events.append(kwargs)
+    module.app.add_record_to_output_file = lambda record: output_calls.append(record)
+    module.utils.list_to_ClassifyRequestRecordList = lambda payload: payload
+    module.task_resend_to_master = lambda message: resend_calls.append(message)
+    module.task_index_classified_record.request.delivery_info = {
+        "routing_key": "index-record",
+        "redelivered": True,
+    }
+
+    module.task_index_classified_record(
+        {"bibcode": "B", "operation_step": "classify", "run_id": "R"}
+    )
+
+    assert output_calls == []
+    assert resend_calls == []
+    assert not any(event["stage"] == "index" for event in events)
+    skip_event = next(event for event in events if event["stage"] == "idempotency_skip")
+    assert skip_event["record_id"] == "B"
+    assert skip_event["extra"]["redelivered"] is True
+    assert skip_event["extra"]["routing_key"] == "index-record"
+
+
+def test_task_index_classified_record_skips_replayed_classify_verify_output(monkeypatch, base_fake_config, dummy_logger):
+    module, _ = _import_tasks_module(monkeypatch, base_fake_config, dummy_logger)
+    module.utils.classifyRequestRecordList_to_list = lambda message: [dict(message)]
+    module.app.index_records_batch = lambda records: [(records[0], "record_already_indexed")]
+    output_calls = []
+    module.perf_metrics.emit_event = lambda **kwargs: None
+    module.utils.add_record_to_output_file = lambda record: output_calls.append(record)
+
+    module.task_index_classified_record(
+        {"bibcode": "B", "operation_step": "classify_verify", "run_id": "R"}
+    )
+
+    assert output_calls == []
+
+
 def test_task_index_classified_record_flushes_touched_output_paths_once_per_batch(monkeypatch, base_fake_config, dummy_logger):
     module, _ = _import_tasks_module(monkeypatch, base_fake_config, dummy_logger)
     module.utils.classifyRequestRecordList_to_list = lambda message: [dict(item) for item in message]
