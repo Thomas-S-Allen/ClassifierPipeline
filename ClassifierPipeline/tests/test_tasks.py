@@ -38,8 +38,22 @@ class IdentityDecorator:
         return wrapper
 
 
+class FakeForwardingConnection:
+    def __init__(self):
+        self.ensure_calls = []
+        self.closed = False
+
+    def ensure_connection(self, **kwargs):
+        self.ensure_calls.append(kwargs)
+
+    def close(self):
+        self.closed = True
+
+
 def _import_tasks_module(monkeypatch, base_fake_config, dummy_logger):
+    fake_forward_task = types.SimpleNamespace(apply_async=lambda *args, **kwargs: None)
     fake_app_instance = types.SimpleNamespace(
+        Task=object,
         exchange="exchange",
         conf=types.SimpleNamespace(CELERY_QUEUES=()),
         index_run=lambda *args, **kwargs: "RUNID",
@@ -50,6 +64,12 @@ def _import_tasks_module(monkeypatch, base_fake_config, dummy_logger):
         query_recently_validated_final_collection_table=lambda **kwargs: [],
         update_validated_records=lambda run_id: ([], []),
         forward_message=lambda message: None,
+        forward_message_dict={
+            "default": {
+                "broker": "pyamqp://test:test@localhost:5682/master_pipeline",
+                "forward message": fake_forward_task,
+            }
+        },
         task=IdentityDecorator(),
     )
 
@@ -1104,11 +1124,49 @@ def test_out_message_converts_and_forwards(monkeypatch, base_fake_config, dummy_
     assert forwarded == [{"wrapped": {"bibcode": "B"}}]
 
 
+def test_out_message_uses_caller_owned_connection(monkeypatch, base_fake_config, dummy_logger):
+    module, fake_app = _import_tasks_module(monkeypatch, base_fake_config, dummy_logger)
+    publish_calls = []
+    connection = object()
+    fake_app.forward_message_dict["default"]["forward message"].apply_async = (
+        lambda *args, **kwargs: publish_calls.append((args, kwargs))
+    )
+
+    module.out_message({"bibcode": "B"}, connection=connection)
+
+    args, kwargs = publish_calls[0]
+    assert args == ()
+    assert kwargs["args"] == ({"wrapped": {"bibcode": "B"}},)
+    assert kwargs["kwargs"] == {}
+    assert kwargs["connection"] is connection
+    assert kwargs["retry"] is True
+    assert kwargs["retry_policy"] == module.MASTER_PUBLISH_RETRY_POLICY
+
+
+def test_create_master_forwarding_connection_enables_confirms(monkeypatch, base_fake_config, dummy_logger):
+    module, fake_app = _import_tasks_module(monkeypatch, base_fake_config, dummy_logger)
+    calls = []
+    connection = object()
+    monkeypatch.setattr(
+        module,
+        "Connection",
+        lambda broker, **kwargs: (calls.append((broker, kwargs)) or connection),
+    )
+
+    assert module._create_master_forwarding_connection() is connection
+    assert calls == [
+        (
+            fake_app.forward_message_dict["default"]["broker"],
+            {"transport_options": {"confirm_publish": True}},
+        )
+    ]
+
+
 def test_task_message_to_master_dict_path(monkeypatch, base_fake_config, dummy_logger):
     module, _ = _import_tasks_module(monkeypatch, base_fake_config, dummy_logger)
     calls = []
     events = []
-    module.out_message = lambda message: calls.append(message)
+    module.out_message = lambda message, connection=None: calls.append(message)
     module.perf_metrics.emit_event = lambda **kwargs: events.append(kwargs)
     module.task_message_to_master({"bibcode": "B", "run_id": "R"})
     assert calls == [{"bibcode": "B", "run_id": "R"}]
@@ -1120,10 +1178,10 @@ def test_task_message_to_master_list_path(monkeypatch, base_fake_config, dummy_l
     calls = []
     events = []
     payload = [{"bibcode": "B1", "run_id": "R"}, {"bibcode": "B2", "run_id": "R"}]
-    module.out_message = lambda message: calls.append(message)
+    module.out_message = lambda message, connection=None: calls.append(message)
     module.perf_metrics.emit_event = lambda **kwargs: events.append(kwargs)
     module.task_message_to_master(payload)
-    assert calls == [payload, payload]
+    assert calls == payload
     forward_events = [event for event in events if event["stage"] == "forward"]
     assert len(forward_events) == 2
 
@@ -1132,30 +1190,66 @@ def test_task_resend_to_master_bibcode_path(monkeypatch, base_fake_config, dummy
     module, _ = _import_tasks_module(monkeypatch, base_fake_config, dummy_logger)
     module.utils.classifyRequestRecordList_to_list = lambda message: [dict(message)]
     module.app.query_final_collection_table = lambda **kwargs: [{"bibcode": "B"}]
+    connection = FakeForwardingConnection()
+    module._create_master_forwarding_connection = lambda: connection
     forwarded = []
-    module.task_message_to_master = lambda message: forwarded.append(message)
+    module._send_message_to_master = lambda message, connection=None: forwarded.append((message, connection))
     module.task_resend_to_master({"bibcode": "B"})
-    assert forwarded == [{"bibcode": "B"}]
+    assert forwarded == [({"bibcode": "B"}, connection)]
+    assert connection.ensure_calls == [{"max_retries": 3}]
+    assert connection.closed is True
 
 
 def test_task_resend_to_master_scix_id_path(monkeypatch, base_fake_config, dummy_logger):
     module, _ = _import_tasks_module(monkeypatch, base_fake_config, dummy_logger)
     module.utils.classifyRequestRecordList_to_list = lambda message: [dict(message)]
     module.app.query_final_collection_table = lambda **kwargs: [{"scix_id": "S"}]
+    connection = FakeForwardingConnection()
+    module._create_master_forwarding_connection = lambda: connection
     forwarded = []
-    module.task_message_to_master = lambda message: forwarded.append(message)
+    module._send_message_to_master = lambda message, connection=None: forwarded.append((message, connection))
     module.task_resend_to_master({"scix_id": "S"})
-    assert forwarded == [{"scix_id": "S"}]
+    assert forwarded == [({"scix_id": "S"}, connection)]
+    assert connection.closed is True
 
 
 def test_task_resend_to_master_run_id_path(monkeypatch, base_fake_config, dummy_logger):
     module, _ = _import_tasks_module(monkeypatch, base_fake_config, dummy_logger)
     module.utils.classifyRequestRecordList_to_list = lambda message: [dict(message)]
-    module.app.query_final_collection_table = lambda **kwargs: [{"bibcode": "B"}]
+    module.app.query_final_collection_table = lambda **kwargs: [{"bibcode": "B1"}, {"bibcode": "B2"}]
+    connection = FakeForwardingConnection()
+    module._create_master_forwarding_connection = lambda: connection
     forwarded = []
-    module.task_message_to_master = lambda message: forwarded.append(message)
+    module._send_message_to_master = lambda message, connection=None: forwarded.append((message, connection))
     module.task_resend_to_master({"run_id": "R"})
-    assert forwarded == [{"bibcode": "B"}]
+    assert forwarded == [
+        ({"bibcode": "B1"}, connection),
+        ({"bibcode": "B2"}, connection),
+    ]
+    assert connection.ensure_calls == [{"max_retries": 3}]
+    assert connection.closed is True
+
+
+@pytest.mark.parametrize("failure", [RuntimeError("publish failed"), KeyboardInterrupt()])
+def test_task_resend_to_master_closes_connection_after_publish_failure(
+    monkeypatch, base_fake_config, dummy_logger, failure
+):
+    module, _ = _import_tasks_module(monkeypatch, base_fake_config, dummy_logger)
+    module.utils.classifyRequestRecordList_to_list = lambda message: [dict(message)]
+    module.app.query_final_collection_table = lambda **kwargs: [{"bibcode": "B1"}, {"bibcode": "B2"}]
+    connection = FakeForwardingConnection()
+    module._create_master_forwarding_connection = lambda: connection
+
+    def fail_on_second_record(message, connection=None):
+        if message["bibcode"] == "B2":
+            raise failure
+
+    module._send_message_to_master = fail_on_second_record
+
+    with pytest.raises(type(failure)):
+        module.task_resend_to_master({"run_id": "R"})
+
+    assert connection.closed is True
 
 
 def test_task_resend_validated_to_master_forwards_recent_records(monkeypatch, base_fake_config, dummy_logger):

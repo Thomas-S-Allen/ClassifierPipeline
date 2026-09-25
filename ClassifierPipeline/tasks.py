@@ -46,7 +46,7 @@ import ClassifierPipeline.message_trace as message_trace
 from ClassifierPipeline.classifier import Classifier
 import ClassifierPipeline.pre_ingest_state as pre_ingest_state
 from adsputils import load_config, setup_logging
-from kombu import Queue
+from kombu import Connection, Queue
 from google.protobuf.json_format import Parse, MessageToDict
 from adsmsg import ClassifyRequestRecord, ClassifyRequestRecordList, ClassifyResponseRecord, ClassifyResponseRecordList
 
@@ -637,7 +637,30 @@ def task_index_classified_record(self, message):
         for output_path in touched_output_paths:
             utils.flush_output_file(output_path)
 
-def out_message(message):
+MASTER_PUBLISH_RETRY_POLICY = {
+    "max_retries": 3,
+    "interval_start": 1,
+    "interval_step": 1,
+    "interval_max": 5,
+}
+
+
+def _master_forwarding_target():
+    target = app.forward_message_dict.get("default")
+    if not target or not target.get("broker") or not target.get("forward message"):
+        raise RuntimeError("Master forwarding is not configured")
+    return target
+
+
+def _create_master_forwarding_connection():
+    target = _master_forwarding_target()
+    return Connection(
+        target["broker"],
+        transport_options={"confirm_publish": True},
+    )
+
+
+def out_message(message, connection=None):
     """
     Helper function to convert and forward a message to the master pipeline.
 
@@ -647,16 +670,21 @@ def out_message(message):
 
     out_message = utils.dict_to_ClassifyResponseRecord(message)
     logger.debug(f"Forwarding message to Master - Message: {out_message}")
-    app.forward_message(out_message)
+    if connection is None:
+        return app.forward_message(out_message)
 
-@app.task(queue="send-record-to-master")
-def task_message_to_master(message):
-    """
-    Task to send the classified record(s) back to the master service.
+    target = _master_forwarding_target()
+    return target["forward message"].apply_async(
+        args=(out_message,),
+        kwargs={},
+        connection=connection,
+        retry=True,
+        retry_policy=MASTER_PUBLISH_RETRY_POLICY,
+    )
 
-    Parameters:
-        message (dict or list): A single record or list of classified records
-    """
+
+def _send_message_to_master(message, connection=None):
+    """Send records to Master, optionally through a caller-owned connection."""
     run_id = message.get("run_id") if isinstance(message, dict) else (message[0].get("run_id") if message else None)
     context_id = message.get("perf_metrics_context_id") if isinstance(message, dict) else ((message[0].get("perf_metrics_context_id")) if message else None)
     record_count = 1 if isinstance(message, dict) else len(message or [])
@@ -669,43 +697,35 @@ def task_message_to_master(message):
         extra={"record_count": record_count},
         config=config,
     ):
-        if isinstance(message, dict):
+        records = [message] if isinstance(message, dict) else message
+        for record in records or []:
             forward_start = time.perf_counter()
             status = "ok"
             try:
-                out_message(message)
-            except Exception:
+                out_message(record, connection=connection)
+            except BaseException:
                 status = "error"
                 raise
             finally:
                 perf_metrics.emit_event(
                     stage="forward",
-                    run_id=message.get("run_id"),
-                    context_id=message.get("perf_metrics_context_id"),
-                    record_id=_record_identifier(message),
+                    run_id=record.get("run_id"),
+                    context_id=record.get("perf_metrics_context_id"),
+                    record_id=_record_identifier(record),
                     duration_ms=(time.perf_counter() - forward_start) * 1000.0,
                     status=status,
                     config=config,
                 )
-        if isinstance(message, list):
-            for msg in message:
-                forward_start = time.perf_counter()
-                status = "ok"
-                try:
-                    out_message(message)
-                except Exception:
-                    status = "error"
-                    raise
-                finally:
-                    perf_metrics.emit_event(
-                        stage="forward",
-                        run_id=msg.get("run_id"),
-                        context_id=msg.get("perf_metrics_context_id"),
-                        record_id=_record_identifier(msg),
-                        duration_ms=(time.perf_counter() - forward_start) * 1000.0,
-                        status=status,
-                        config=config,
-                    )
+
+@app.task(queue="send-record-to-master")
+def task_message_to_master(message):
+    """
+    Task to send the classified record(s) back to the master service.
+
+    Parameters:
+        message (dict or list): A single record or list of classified records
+    """
+    return _send_message_to_master(message)
 
 # @app.task(queue="classify-record")
 @app.task(queue="send-record-to-master")
@@ -730,26 +750,33 @@ def task_resend_to_master(message):
     ):
         logger.info(f"Resending records to master")
 
-        logger.debug('Request list: {}'.format(request_list))
-        for request in request_list:
-            logger.info('Request: {}'.format(request))
+        connection = _create_master_forwarding_connection()
+        try:
+            connection.ensure_connection(max_retries=3)
+            logger.debug('Request list: {}'.format(request_list))
+            for request in request_list:
+                logger.info('Request: {}'.format(request))
 
-            if 'bibcode' in request:
-                record_id = request['bibcode']
-                record_list = app.query_final_collection_table(bibcode=request['bibcode'])
-            elif 'scix_id' in request:
-                record_list = app.query_final_collection_table(scix_id=request['scix_id'])
-            elif 'run_id' in request:
-                record_list = app.query_final_collection_table(run_id=request['run_id'])
+                if 'bibcode' in request:
+                    record_list = app.query_final_collection_table(bibcode=request['bibcode'])
+                elif 'scix_id' in request:
+                    record_list = app.query_final_collection_table(scix_id=request['scix_id'])
+                elif 'run_id' in request:
+                    record_list = app.query_final_collection_table(run_id=request['run_id'])
+                else:
+                    raise ValueError("Resend request requires bibcode, scix_id, or run_id")
 
-            for record in record_list:
-                record_id = None
-                if 'scix_id' in record:
-                    record_id = record['scix_id']
-                if 'bibcode' in record:
-                    record_id = record['bibcode']
-                logger.info(f"Sending record {record_id} to master")
-                task_message_to_master(record)
+                for record in record_list:
+                    record_id = _record_identifier(record)
+                    logger.info(f"Sending record {record_id} to master")
+                    try:
+                        _send_message_to_master(record, connection=connection)
+                    except BaseException:
+                        logger.error(f"Failed to send record {record_id} to master")
+                        raise
+                    logger.info(f"Published record {record_id} to the Master broker")
+        finally:
+            connection.close()
 
 
 @app.task(queue="send-record-to-master")
