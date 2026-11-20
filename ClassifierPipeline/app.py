@@ -3,12 +3,12 @@ SciX Classifier Celery App
 
 This module defines the `SciXClassifierCelery` class, which extends the `ADSCelery`
 class and facilitates the classification and validation of scientific articles for
-inclusion in specific collections. It interfaces with SQLAlchemy models and a 
+inclusion in specific collections. It interfaces with SQLAlchemy models and a
 configuration to log, index, validate, and update classification results.
 
 The app uses a predefined set of allowed categories from the config and saves
 classification metadata such as models, scores, overrides, and collections into
-the database. It handles both automatic classification and manual overrides for 
+the database. It handles both automatic classification and manual overrides for
 validation purposes.
 
 Dependencies:
@@ -365,7 +365,8 @@ class SciXClassifierCelery(ADSCelery):
                 for spec in batch_specs:
                     record = spec["record"]
                     identifier_kind, identifier_value = self._record_key(record)
-                    logical_key = (record.get("run_id"), identifier_kind, identifier_value)
+                    # Hot fix TSA 09-03-26: set run_id to be an integer because message2dict returns a string
+                    logical_key = (int(record.get("run_id")), identifier_kind, identifier_value)
                     spec["logical_key"] = logical_key
                     if logical_key in existing_record_keys or logical_key in seen_record_keys:
                         spec["status"] = "record_already_indexed"
@@ -484,7 +485,7 @@ class SciXClassifierCelery(ADSCelery):
             record (dict): The classification result record to store
 
         Returns:
-            tuple: (record, status), where status is a string message indicating 
+            tuple: (record, status), where status is a string message indicating
                    success, failure, or type of update
         """
         with perf_metrics.timed_profile(
@@ -762,7 +763,7 @@ class SciXClassifierCelery(ADSCelery):
 
     def update_validated_records(self, run_id):
         """
-        Updates the FinalCollectionTable to mark unvalidated records as validated 
+        Updates the FinalCollectionTable to mark unvalidated records as validated
         for a specific run ID.
 
         Parameters:
@@ -801,4 +802,4 @@ class SciXClassifierCelery(ADSCelery):
 
             logger.debug(f'List of validated records: {record_list}')
             return record_list, success_list
- 
+
