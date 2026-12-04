@@ -516,11 +516,10 @@ def classifyRequestRecordList_to_list(message):
     for request in request_list:
         logger.debug(f'Unpacking request: {request}')
         record = MessageToDict(request,preserving_proto_field_name=True)
-        #Hot Fix TSA 09-03-26: MessageToDict returns runid as a string, force it to be an integer
         if 'run_id' not in record:
             logger.info(f"Missing run_in id in ClassifyRequestRecord {record}")
         try:
-            record['run_id'] = int(record['run_id'])
+            record['run_id'] = request.run_id
         except KeyError:
             pass
         record.setdefault("collections", [])
